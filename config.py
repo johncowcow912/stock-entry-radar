@@ -1,4 +1,4 @@
-APP_TITLE = "台美股 AI 投資助理 4.1.4"
+APP_TITLE = "台美股 AI 投資助理 4.1.5"
 DEFAULT_WATCHLIST = """台積電
 鴻海
 力積電
@@ -85,3 +85,21 @@ TAIWAN_NAME_FALLBACKS = {
         "market": "台股上市",
     },
 }
+
+
+# 「機會雷達」內建候選池。
+# 採用較常見、流動性通常較高的台美股作為掃描起點，
+# 不是推薦名單，也不代表未來一定上漲。
+TAIWAN_RADAR_UNIVERSE = [
+    "2330", "2317", "2454", "2308", "2881",
+    "2882", "2891", "2303", "3711", "2382",
+    "2357", "3034", "2379", "2603", "2615",
+    "2886", "2884", "3008", "6669", "2327",
+]
+
+US_RADAR_UNIVERSE = [
+    "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL",
+    "META", "TSLA", "AMD", "AVGO", "NFLX",
+    "PLTR", "CRCL", "TSM", "MU", "ARM",
+    "ORCL", "CRM", "JPM", "V", "COST",
+]

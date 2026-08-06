@@ -7,7 +7,12 @@ from io import BytesIO
 import pandas as pd
 import streamlit as st
 
-from config import APP_TITLE, DEFAULT_WATCHLIST
+from config import (
+    APP_TITLE,
+    DEFAULT_WATCHLIST,
+    TAIWAN_RADAR_UNIVERSE,
+    US_RADAR_UNIVERSE,
+)
 from core.scoring import analyze_stock
 from core.strategy import build_trade_plan
 from core.summary import build_summary, score_label
@@ -48,7 +53,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("📊 台美股 AI 投資助理 4.1.4")
+st.title("📊 台美股 AI 投資助理 4.1.5")
 st.caption(
     "動態權重評分、分批進場計畫、鉅亨新聞標題追蹤與專業技術圖表｜僅供研究"
 )
@@ -78,6 +83,28 @@ with st.sidebar:
         0.5,
     )
     news_days = st.slider("新聞追蹤天數", 1, 14, 7)
+
+    st.divider()
+    st.subheader("📡 機會雷達")
+    radar_market = st.selectbox(
+        "掃描市場",
+        ["台股＋美股", "台股", "美股"],
+    )
+    radar_threshold = st.slider(
+        "最低候選分數",
+        60,
+        90,
+        72,
+        1,
+        help="只顯示達到此分數的非自選股候選。",
+    )
+    radar_limit = st.slider(
+        "最多顯示幾檔",
+        3,
+        15,
+        8,
+    )
+
     run = st.button(
         "🚀 更新全部分析",
         type="primary",
@@ -412,6 +439,99 @@ def get_or_analyze_portfolio_stock(raw_value, analyses):
         return identity, None, str(exc)
 
 
+
+def current_excluded_tickers(analyses, portfolio_frame):
+    excluded = {
+        item["analysis"].ticker
+        for item in analyses
+    }
+
+    if portfolio_frame is not None and not portfolio_frame.empty:
+        for raw_value in portfolio_frame.get("股票", []):
+            try:
+                excluded.add(resolve_stock(str(raw_value)).ticker)
+            except Exception:
+                continue
+
+    return excluded
+
+
+def build_radar_universe(selected_market: str) -> list[str]:
+    if selected_market == "台股":
+        return list(TAIWAN_RADAR_UNIVERSE)
+    if selected_market == "美股":
+        return list(US_RADAR_UNIVERSE)
+    return list(TAIWAN_RADAR_UNIVERSE) + list(US_RADAR_UNIVERSE)
+
+
+def run_opportunity_radar(
+    selected_market: str,
+    minimum_score: int,
+    maximum_results: int,
+    analyses,
+    portfolio_frame,
+):
+    excluded = current_excluded_tickers(
+        analyses,
+        portfolio_frame,
+    )
+    candidates = []
+    errors = []
+
+    universe = build_radar_universe(selected_market)
+    progress = st.progress(0)
+    status = st.empty()
+
+    for index, raw_value in enumerate(universe):
+        try:
+            identity = resolve_stock(raw_value)
+
+            if identity.ticker in excluded:
+                continue
+
+            status.write(
+                f"機會雷達掃描中：{identity.name}（{identity.ticker}）"
+            )
+
+            analysis = analyze_stock(
+                identity.ticker,
+                name=identity.name,
+                market_name=identity.market,
+            )
+            plan = build_trade_plan(analysis)
+
+            # 只有分數達標，且交易計畫允許首批布局時才列入。
+            if (
+                analysis.total_score >= minimum_score
+                and plan.first_ratio > 0
+            ):
+                candidates.append(
+                    {
+                        "analysis": analysis,
+                        "plan": plan,
+                        "summary": build_summary(analysis, plan),
+                    }
+                )
+        except Exception as exc:
+            errors.append(f"{raw_value}: {exc}")
+        finally:
+            progress.progress(
+                (index + 1) / max(1, len(universe))
+            )
+
+    status.empty()
+
+    candidates.sort(
+        key=lambda item: (
+            item["analysis"].total_score,
+            item["analysis"].data_confidence,
+        ),
+        reverse=True,
+    )
+
+    return candidates[:maximum_results], errors
+
+
 if run:
     raw_tokens = [
         value.strip()
@@ -463,8 +583,15 @@ if run:
 analyses = st.session_state.get("analyses_41", [])
 errors = st.session_state.get("errors_41", [])
 
-tab_home, tab_stock, tab_news, tab_portfolio, tab_help = st.tabs(
-    ["🏠 首頁", "🔎 個股分析", "📰 鉅亨新聞", "💼 持股", "📘 說明"]
+tab_home, tab_radar, tab_stock, tab_news, tab_portfolio, tab_help = st.tabs(
+    [
+        "🏠 首頁",
+        "📡 機會雷達",
+        "🔎 個股分析",
+        "📰 鉅亨新聞",
+        "💼 持股",
+        "📘 說明",
+    ]
 )
 
 with tab_home:
@@ -527,6 +654,169 @@ with tab_home:
         st.caption(
             "基本面資料缺漏時，4.1會降低該項權重並重新正規化，不再直接把缺資料視為零分。"
         )
+
+
+with tab_radar:
+    st.subheader("📡 非自選股機會雷達")
+    st.caption(
+        "從內建台美股候選池中，排除目前自選股與持股，再篩選符合分數及分批策略門檻的標的。"
+    )
+
+    st.warning(
+        "這裡顯示的是條件候選，不是保證買進建議。請仍查看個股風險、財報與新聞原文。"
+    )
+
+    portfolio_for_radar = st.session_state.get(
+        "portfolio_41",
+        pd.DataFrame(columns=["股票", "買進成本", "股數"]),
+    )
+
+    if st.button(
+        "🔎 開始掃描非自選股",
+        type="primary",
+        use_container_width=True,
+        key="run_radar_button",
+    ):
+        radar_results, radar_errors = run_opportunity_radar(
+            selected_market=radar_market,
+            minimum_score=radar_threshold,
+            maximum_results=radar_limit,
+            analyses=analyses,
+            portfolio_frame=portfolio_for_radar,
+        )
+        st.session_state["radar_results_415"] = radar_results
+        st.session_state["radar_errors_415"] = radar_errors
+
+    radar_results = st.session_state.get(
+        "radar_results_415",
+        [],
+    )
+    radar_errors = st.session_state.get(
+        "radar_errors_415",
+        [],
+    )
+
+    if not radar_results:
+        st.info(
+            "尚未掃描，或目前沒有股票達到你設定的候選門檻。"
+        )
+    else:
+        radar_table = pd.DataFrame(
+            [
+                {
+                    "排名": index + 1,
+                    "股票名稱": item["analysis"].name,
+                    "代號": item["analysis"].ticker,
+                    "市場": item["analysis"].market_name,
+                    "綜合分數": item["analysis"].total_score,
+                    "資料完整度": f'{item["analysis"].data_confidence}%',
+                    "最新價": round(item["analysis"].price, 2),
+                    "首批區間": (
+                        f'{item["plan"].first_entry_low:.2f}'
+                        f'～{item["plan"].first_entry_high:.2f}'
+                    ),
+                    "首批比例": f'{item["plan"].first_ratio}%',
+                    "停損參考": round(
+                        item["plan"].stop_loss,
+                        2,
+                    ),
+                    "策略": item["plan"].action,
+                }
+                for index, item in enumerate(radar_results)
+            ]
+        )
+
+        st.dataframe(
+            radar_table,
+            hide_index=True,
+            use_container_width=True,
+        )
+
+        for index, item in enumerate(radar_results):
+            analysis = item["analysis"]
+            plan = item["plan"]
+
+            with st.expander(
+                f"{index + 1}. {analysis.name}（{analysis.ticker}）"
+                f"｜{analysis.total_score}分"
+            ):
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric(
+                    "綜合分數",
+                    f"{analysis.total_score}/100",
+                )
+                c2.metric(
+                    "最新價",
+                    f"{analysis.price:,.2f}",
+                )
+                c3.metric(
+                    "首批區間",
+                    f"{plan.first_entry_low:,.2f}"
+                    f"～{plan.first_entry_high:,.2f}",
+                    f"{plan.first_ratio}%",
+                )
+                c4.metric(
+                    "停損參考",
+                    f"{plan.stop_loss:,.2f}",
+                )
+
+                st.info(item["summary"])
+
+                if analysis.positives:
+                    st.success(
+                        "有利條件："
+                        + "、".join(analysis.positives[:6])
+                    )
+                if analysis.risks:
+                    st.warning(
+                        "風險提醒："
+                        + "、".join(analysis.risks[:6])
+                    )
+
+                if st.button(
+                    f"加入自選股：{analysis.name}",
+                    key=f"add_radar_{analysis.ticker}",
+                ):
+                    current_lines = [
+                        line.strip()
+                        for line in st.session_state.get(
+                            "watchlist_41",
+                            "",
+                        ).splitlines()
+                        if line.strip()
+                    ]
+                    normalized_existing = {
+                        normalize_security_name(line)
+                        for line in current_lines
+                    }
+                    normalized_name = normalize_security_name(
+                        analysis.name
+                    )
+
+                    if normalized_name not in normalized_existing:
+                        current_lines.append(analysis.name)
+                        st.session_state["watchlist_41"] = (
+                            "\n".join(current_lines)
+                        )
+                        st.success(
+                            f"{analysis.name}已加入左側自選股。"
+                        )
+                    else:
+                        st.info("這檔股票已在自選股中。")
+
+        st.download_button(
+            "下載機會雷達候選CSV",
+            radar_table.to_csv(
+                index=False
+            ).encode("utf-8-sig"),
+            "opportunity_radar_4_1_5.csv",
+            "text/csv",
+        )
+
+    if radar_errors:
+        with st.expander("掃描時未取得資料的股票"):
+            for message in radar_errors:
+                st.write("• " + message)
 
 with tab_stock:
     if not analyses:
@@ -957,6 +1247,11 @@ with tab_portfolio:
 with tab_help:
     st.markdown(
         """
+### 4.1.5 的核心改進
+
+0. **非自選股機會雷達**  
+   從內建台美股候選池中排除自選股與持股，再找出達到分數及分批布局條件的候選標的，可一鍵加入自選股。
+
 ### 4.1.4 的核心改進
 
 0. **持股自動分析**  
