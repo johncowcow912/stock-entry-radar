@@ -19,6 +19,8 @@ class ComponentScore:
 @dataclass
 class Analysis:
     ticker: str
+    name: str
+    market_name: str
     price: float
     total_score: int
     data_confidence: int
@@ -292,7 +294,11 @@ def dynamic_weighted_score(components: dict[str, ComponentScore]) -> tuple[int, 
     return round(score), round(confidence * 100)
 
 
-def analyze_stock(ticker: str) -> Analysis:
+def analyze_stock(
+    ticker: str,
+    name: str | None = None,
+    market_name: str | None = None,
+) -> Analysis:
     data = add_indicators(download_price(ticker))
     fundamentals = fetch_fundamentals(ticker)
 
@@ -325,6 +331,8 @@ def analyze_stock(ticker: str) -> Analysis:
 
     return Analysis(
         ticker=ticker,
+        name=name or ticker,
+        market_name=market_name or "美股／其他",
         price=float(data.iloc[-1]["Close"]),
         total_score=total_score,
         data_confidence=confidence,

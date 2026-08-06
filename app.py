@@ -11,7 +11,7 @@ from config import APP_TITLE, DEFAULT_WATCHLIST
 from core.scoring import analyze_stock
 from core.strategy import build_trade_plan
 from core.summary import build_summary, score_label
-from data.market import normalize_ticker
+from data.market import resolve_stock
 from data.news import (
     cnyes_search_url,
     fetch_cnyes_news,
@@ -48,22 +48,19 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("📊 台美股 AI 投資助理 4.1.1")
+st.title("📊 台美股 AI 投資助理 4.1.2")
 st.caption(
     "動態權重評分、分批進場計畫、鉅亨新聞標題追蹤與專業技術圖表｜僅供研究"
 )
 
 with st.sidebar:
     st.header("⚙️ 分析設定")
-    selected_market = st.selectbox(
-        "輸入市場",
-        ["自動判斷", "美股", "台股上市", "台股上櫃"],
-    )
+    st.info("台股只要輸入代號，系統會自動判斷上市或上櫃。")
     watchlist = st.text_area(
         "我的自選股",
         value=st.session_state.get("watchlist_41", DEFAULT_WATCHLIST),
         height=220,
-        help="每行輸入一檔。台股可輸入2330.TW，美股輸入AAPL。",
+        help="每行輸入一檔。台股直接輸入2330，美股輸入AAPL。",
     )
     st.session_state["watchlist_41"] = watchlist
 
@@ -180,7 +177,7 @@ def clean_ticker(value) -> str:
     text = str(value).upper().strip()
     text = text.replace('="', "").replace('"', "").replace("'", "")
 
-    taiwan_code = re.search(r"(?<!\d)(\d{4,6})(?!\d)", text)
+    taiwan_code = re.search(r"(?<!\d)(\d{4,6}[A-Z]?)(?![A-Z0-9])", text)
     if taiwan_code:
         return taiwan_code.group(1)
 
@@ -191,17 +188,45 @@ def clean_ticker(value) -> str:
     return re.sub(r"\s+", "", text)
 
 
+def normalize_security_name(value) -> str:
+    if pd.isna(value):
+        return ""
+
+    text = str(value).strip().upper()
+    text = text.replace("臺", "台")
+    return re.sub(
+        r"[\s_\-－—（）()【】\[\]股份有限公司]+",
+        "",
+        text,
+    )
+
+
+def stock_label(analysis) -> str:
+    if analysis.name and analysis.name != analysis.ticker:
+        return f"{analysis.name}（{analysis.ticker}）"
+    return analysis.ticker
+
+
 def match_canonical_ticker(raw_ticker: str, analyses):
-    cleaned = clean_ticker(raw_ticker)
+    raw_text = "" if pd.isna(raw_ticker) else str(raw_ticker).strip()
+    cleaned = clean_ticker(raw_text)
     cleaned_base = cleaned.split(".")[0]
+    normalized_name = normalize_security_name(raw_text)
 
     for item in analyses:
-        canonical = item["analysis"].ticker.upper()
+        analysis = item["analysis"]
+        canonical = analysis.ticker.upper()
         canonical_base = canonical.split(".")[0]
+        analysis_name = normalize_security_name(analysis.name)
+
         if cleaned == canonical or cleaned_base == canonical_base:
             return canonical
 
-    return cleaned
+        if normalized_name and analysis_name:
+            if normalized_name == analysis_name:
+                return canonical
+
+    return cleaned or raw_text
 
 
 def standardize_portfolio_frame(frame: pd.DataFrame, analyses):
@@ -352,22 +377,30 @@ if run:
         if value.strip()
     ]
 
-    tickers = [
-        normalize_ticker(token, selected_market)
-        if selected_market != "自動判斷"
-        else token.upper()
-        for token in raw_tokens
-    ]
+    identities = []
+    resolve_errors = []
+
+    for token in raw_tokens:
+        try:
+            identities.append(resolve_stock(token))
+        except Exception as exc:
+            resolve_errors.append(f"{token}: {exc}")
 
     analyses = []
-    errors = []
+    errors = list(resolve_errors)
     progress = st.progress(0)
     status = st.empty()
 
-    for index, ticker in enumerate(tickers):
-        status.write(f"分析中：{ticker}")
+    for index, identity in enumerate(identities):
+        status.write(
+            f"分析中：{identity.name}（{identity.ticker}）"
+        )
         try:
-            analysis = analyze_stock(ticker)
+            analysis = analyze_stock(
+                identity.ticker,
+                name=identity.name,
+                market_name=identity.market,
+            )
             plan = build_trade_plan(analysis)
             analyses.append(
                 {
@@ -377,9 +410,9 @@ if run:
                 }
             )
         except Exception as exc:
-            errors.append(f"{ticker}: {exc}")
+            errors.append(f"{identity.raw}: {exc}")
 
-        progress.progress((index + 1) / max(1, len(tickers)))
+        progress.progress((index + 1) / max(1, len(identities)))
 
     status.empty()
     st.session_state["analyses_41"] = analyses
@@ -410,7 +443,8 @@ with tab_home:
             f"""
 <div class="hero-card">
 <div class="muted">{score_label(analysis.total_score)}</div>
-<div style="font-size:1.55rem;font-weight:800;">{analysis.ticker}</div>
+<div style="font-size:1.55rem;font-weight:800;">{analysis.name}</div>
+<div class="muted">{analysis.ticker}｜{analysis.market_name}</div>
 <div class="big-score">{analysis.total_score} 分</div>
 <div style="margin-top:8px;">{plan.action}</div>
 <div class="muted" style="margin-top:8px;">
@@ -429,7 +463,8 @@ with tab_home:
             [
                 {
                     "排名": index + 1,
-                    "股票": item["analysis"].ticker,
+                    "股票名稱": item["analysis"].name,
+                    "代號": item["analysis"].ticker,
                     "綜合分數": item["analysis"].total_score,
                     "資料完整度": f'{item["analysis"].data_confidence}%',
                     "技術面": item["analysis"].technical.score,
@@ -455,9 +490,14 @@ with tab_stock:
     if not analyses:
         st.info("請先完成一次分析。")
     else:
+        stock_options = {
+            item["analysis"].ticker: stock_label(item["analysis"])
+            for item in analyses
+        }
         selected = st.selectbox(
             "選擇股票",
-            [item["analysis"].ticker for item in analyses],
+            list(stock_options.keys()),
+            format_func=lambda value: stock_options[value],
         )
         item = next(
             value
@@ -467,7 +507,10 @@ with tab_stock:
         analysis = item["analysis"]
         plan = item["plan"]
 
-        st.subheader(f"{analysis.ticker}｜{score_label(analysis.total_score)}")
+        st.subheader(
+            f"{analysis.name}（{analysis.ticker}）｜"
+            f"{score_label(analysis.total_score)}"
+        )
         c1, c2, c3, c4, c5 = st.columns(5)
         c1.metric("綜合分數", f"{analysis.total_score}/100")
         c2.metric("技術面", analysis.technical.score)
@@ -529,7 +572,10 @@ with tab_stock:
             st.warning("風險提醒：" + "、".join(analysis.risks[:8]))
 
         st.plotly_chart(
-            technical_chart(analysis.data, analysis.ticker),
+            technical_chart(
+                analysis.data,
+                f"{analysis.name}（{analysis.ticker}）",
+            ),
             use_container_width=True,
         )
 
@@ -537,10 +583,20 @@ with tab_news:
     if not analyses:
         st.info("請先完成一次分析。")
     else:
+        news_options = {
+            item["analysis"].ticker: stock_label(item["analysis"])
+            for item in analyses
+        }
         selected_news_ticker = st.selectbox(
             "新聞追蹤股票",
-            [item["analysis"].ticker for item in analyses],
+            list(news_options.keys()),
+            format_func=lambda value: news_options[value],
             key="news_ticker",
+        )
+        selected_news_analysis = next(
+            item["analysis"]
+            for item in analyses
+            if item["analysis"].ticker == selected_news_ticker
         )
 
         st.caption(
@@ -552,6 +608,7 @@ with tab_news:
                 selected_news_ticker,
                 days=news_days,
                 limit=8,
+                display_name=selected_news_analysis.name,
             )
             overview = news_overview(news)
 
@@ -602,7 +659,10 @@ with tab_news:
             )
             st.link_button(
                 "改到鉅亨網搜尋",
-                cnyes_search_url(selected_news_ticker),
+                cnyes_search_url(
+                    selected_news_ticker,
+                    selected_news_analysis.name,
+                ),
             )
 
 with tab_portfolio:
@@ -732,9 +792,16 @@ with tab_portfolio:
                     pnl_amount = None
                     advice = "請先把此股票加入左側自選股"
 
+                display_name = (
+                    matched["analysis"].name
+                    if matched
+                    else str(row.get("股票", ticker))
+                )
+
                 output.append(
                     {
-                        "股票": ticker,
+                        "股票名稱": display_name,
+                        "代號": ticker,
                         "買進成本": round(cost, 2),
                         "股數": shares,
                         "最新價": (
@@ -787,6 +854,11 @@ with tab_portfolio:
 with tab_help:
     st.markdown(
         """
+### 4.1.2 的核心改進
+
+0. **代號自動辨識與中文名稱**  
+   台股只輸入代號，系統會從證交所與櫃買中心名冊自動判斷上市／上櫃，並顯示證券名稱。
+
 ### 4.1 的核心改進
 
 1. **動態權重**  

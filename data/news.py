@@ -69,7 +69,10 @@ def _clean(value: str | None) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def ticker_query(ticker: str) -> str:
+def ticker_query(ticker: str, display_name: str | None = None) -> str:
+    if display_name and display_name != ticker:
+        base = ticker.replace(".TW", "").replace(".TWO", "")
+        return f"{display_name} {base}"
     if ticker in TICKER_ALIASES:
         return TICKER_ALIASES[ticker]
     return ticker.replace(".TW", "").replace(".TWO", "")
@@ -107,12 +110,17 @@ def evidence_class(signature: str, category_slug: str, title: str) -> str:
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def fetch_cnyes_news(ticker: str, days: int = 7, limit: int = 8) -> list[dict]:
+def fetch_cnyes_news(
+    ticker: str,
+    days: int = 7,
+    limit: int = 8,
+    display_name: str | None = None,
+) -> list[dict]:
     """
     僅讀取鉅亨網搜尋 API 提供的標題、時間、來源、分類與文章 ID。
     不抓取或重製完整文章內容。
     """
-    query = ticker_query(ticker)
+    query = ticker_query(ticker, display_name)
     url = "https://api.cnyes.com/media/api/v1/search/news"
     params = {"q": query, "page": 1}
     headers = {
@@ -198,5 +206,8 @@ def news_overview(news: list[dict]) -> dict:
     }
 
 
-def cnyes_search_url(ticker: str) -> str:
-    return f"https://news.cnyes.com/search?q={quote(ticker_query(ticker))}"
+def cnyes_search_url(
+    ticker: str,
+    display_name: str | None = None,
+) -> str:
+    return f"https://news.cnyes.com/search?q={quote(ticker_query(ticker, display_name))}"
