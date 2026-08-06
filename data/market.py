@@ -8,6 +8,8 @@ import requests
 import streamlit as st
 import yfinance as yf
 
+from config import TAIWAN_NAME_FALLBACKS, US_NAME_ALIASES
+
 
 TWSE_STOCK_LIST_URL = (
     "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
@@ -37,7 +39,7 @@ def download_price(ticker: str, period: str = "2y") -> pd.DataFrame:
     )
 
     if df.empty:
-        raise ValueError("查無行情，請確認股票代號。")
+        raise ValueError("查無行情，請確認股票名稱或代號。")
 
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
@@ -56,6 +58,22 @@ def classify_market(ticker: str) -> str:
     if ticker.endswith(".TWO"):
         return "台股上櫃"
     return "美股／其他"
+
+
+def normalize_stock_name(value: str) -> str:
+    text = str(value or "").strip().upper()
+    text = text.replace("臺", "台")
+    text = text.replace("台灣五十", "台灣50")
+    text = re.sub(
+        r"(股份有限公司|有限公司|股份|公司)$",
+        "",
+        text,
+    )
+    return re.sub(
+        r"[\s_\-－—（）()【】\[\]．。,.，/:：'\"]+",
+        "",
+        text,
+    )
 
 
 def _pick_value(row: dict, candidates: list[str]) -> str:
@@ -133,11 +151,11 @@ def _parse_stock_rows(
 @st.cache_data(ttl=21600, show_spinner=False)
 def fetch_taiwan_stock_master() -> dict[str, dict]:
     """
-    取得臺灣上市及上櫃證券代號與名稱。
-    任一資料源暫時失敗時，仍保留另一資料源的結果。
+    取得上市及上櫃證券代號與名稱。
+    若官方端點其中一個暫時失敗，仍保留另一來源及內建備援。
     """
     headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; PersonalStockRadar/4.1.2)",
+        "User-Agent": "Mozilla/5.0 (compatible; PersonalStockRadar/4.1.3)",
         "Accept": "application/json",
     }
     master: dict[str, dict] = {}
@@ -185,7 +203,43 @@ def fetch_taiwan_stock_master() -> dict[str, dict]:
         except Exception:
             continue
 
+    # 官方名冊優先；備援只補缺少的代號。
+    for fallback in TAIWAN_NAME_FALLBACKS.values():
+        code = fallback["ticker"].split(".")[0]
+        master.setdefault(code, dict(fallback))
+
     return master
+
+
+def build_name_index(master: dict[str, dict]) -> dict[str, list[dict]]:
+    index: dict[str, list[dict]] = {}
+
+    for code, item in master.items():
+        normalized = normalize_stock_name(item.get("name", ""))
+        if not normalized:
+            continue
+
+        record = {
+            "code": code,
+            "ticker": item["ticker"],
+            "name": item["name"],
+            "market": item["market"],
+        }
+        index.setdefault(normalized, []).append(record)
+
+    for fallback_name, fallback in TAIWAN_NAME_FALLBACKS.items():
+        normalized = normalize_stock_name(fallback_name)
+        record = {
+            "code": fallback["ticker"].split(".")[0],
+            "ticker": fallback["ticker"],
+            "name": fallback["name"],
+            "market": fallback["market"],
+        }
+        existing = index.setdefault(normalized, [])
+        if not any(item["ticker"] == record["ticker"] for item in existing):
+            existing.append(record)
+
+    return index
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
@@ -202,41 +256,123 @@ def fetch_yahoo_name(ticker: str) -> str:
         return ticker
 
 
-def _clean_raw_code(raw: str) -> str:
+def _clean_raw_text(raw: str) -> str:
     text = str(raw).strip().upper()
     text = text.replace('="', "").replace('"', "").replace("'", "")
     return re.sub(r"\s+", "", text)
 
 
+def _identity_from_item(raw: str, item: dict) -> StockIdentity:
+    return StockIdentity(
+        raw=raw,
+        ticker=item["ticker"],
+        name=item["name"],
+        market=item["market"],
+    )
+
+
+def _resolve_taiwan_name(
+    raw: str,
+    cleaned: str,
+    master: dict[str, dict],
+) -> StockIdentity | None:
+    index = build_name_index(master)
+    normalized_input = normalize_stock_name(cleaned)
+
+    if not normalized_input:
+        return None
+
+    # 完整名稱優先。
+    exact = index.get(normalized_input, [])
+    if len(exact) == 1:
+        return _identity_from_item(raw, exact[0])
+    if len(exact) > 1:
+        options = "、".join(
+            f'{item["name"]}（{item["code"]}）'
+            for item in exact[:8]
+        )
+        raise ValueError(f"名稱有多個結果：{options}")
+
+    # 輸入「台積電2330」或「2330台積電」時，代號優先。
+    code_match = re.search(r"(?<!\d)(\d{4,6}[A-Z]?)(?![A-Z0-9])", cleaned)
+    if code_match:
+        code = code_match.group(1)
+        item = master.get(code)
+        if item:
+            return _identity_from_item(raw, item)
+
+    # 唯一的部分名稱可以自動轉換；多個結果則要求輸入更完整。
+    partial_matches: list[dict] = []
+    seen: set[str] = set()
+
+    if len(normalized_input) >= 2:
+        for normalized_name, records in index.items():
+            if (
+                normalized_input in normalized_name
+                or normalized_name in normalized_input
+            ):
+                for record in records:
+                    if record["ticker"] not in seen:
+                        seen.add(record["ticker"])
+                        partial_matches.append(record)
+
+    if len(partial_matches) == 1:
+        return _identity_from_item(raw, partial_matches[0])
+
+    if len(partial_matches) > 1:
+        options = "、".join(
+            f'{item["name"]}（{item["code"]}）'
+            for item in partial_matches[:8]
+        )
+        raise ValueError(
+            f"名稱不夠明確，可能是：{options}。請輸入完整名稱或代號。"
+        )
+
+    return None
+
+
+def _resolve_us_alias(raw: str, cleaned: str) -> StockIdentity | None:
+    normalized = normalize_stock_name(cleaned)
+    ticker = US_NAME_ALIASES.get(normalized)
+
+    if not ticker:
+        return None
+
+    download_price(ticker, period="6mo")
+    return StockIdentity(
+        raw=raw,
+        ticker=ticker,
+        name=fetch_yahoo_name(ticker),
+        market="美股／其他",
+    )
+
+
 def resolve_stock(raw: str) -> StockIdentity:
     """
-    使用者只需輸入代號：
-    - 台股先由證交所／櫃買中心名冊自動判斷 TW 或 TWO。
-    - 名冊暫時無法取得時，再依序嘗試 .TW 與 .TWO。
-    - 英文字母代號視為美股或其他 Yahoo Finance 支援標的。
+    支援以下輸入：
+    - 台股代號：2330、00985A
+    - 台股名稱：台積電、群創、主動野村台灣50
+    - 名稱加代號：台積電2330、2330台積電
+    - 美股代號：AAPL、NVDA
+    - 常見美股中文或英文名稱：蘋果、輝達、NVIDIA
     """
-    cleaned = _clean_raw_code(raw)
+    cleaned = _clean_raw_text(raw)
     if not cleaned:
-        raise ValueError("股票代號不可為空白。")
+        raise ValueError("股票名稱或代號不可為空白。")
+
+    master = fetch_taiwan_stock_master()
 
     explicit_match = re.fullmatch(
         r"([0-9]{4,6}[A-Z]?)[.](TW|TWO)",
         cleaned,
     )
-    master = fetch_taiwan_stock_master()
-
     if explicit_match:
         code = explicit_match.group(1)
         suffix = f".{explicit_match.group(2)}"
         item = master.get(code)
 
         if item and item["ticker"].endswith(suffix):
-            return StockIdentity(
-                raw=raw,
-                ticker=item["ticker"],
-                name=item["name"],
-                market=item["market"],
-            )
+            return _identity_from_item(raw, item)
 
         ticker = f"{code}{suffix}"
         download_price(ticker, period="6mo")
@@ -250,18 +386,12 @@ def resolve_stock(raw: str) -> StockIdentity:
     if re.fullmatch(r"[0-9]{4,6}[A-Z]?", cleaned):
         item = master.get(cleaned)
         if item:
-            return StockIdentity(
-                raw=raw,
-                ticker=item["ticker"],
-                name=item["name"],
-                market=item["market"],
-            )
+            return _identity_from_item(raw, item)
 
-        attempts = [
+        for ticker, market_name in [
             (f"{cleaned}.TW", "台股上市"),
             (f"{cleaned}.TWO", "台股上櫃"),
-        ]
-        for ticker, market_name in attempts:
+        ]:
             try:
                 download_price(ticker, period="6mo")
                 return StockIdentity(
@@ -273,17 +403,28 @@ def resolve_stock(raw: str) -> StockIdentity:
             except Exception:
                 continue
 
-        raise ValueError(
-            "查無上市或上櫃行情，請確認股票代號。"
+        raise ValueError("查無上市或上櫃行情，請確認股票代號。")
+
+    taiwan_name_match = _resolve_taiwan_name(raw, cleaned, master)
+    if taiwan_name_match:
+        return taiwan_name_match
+
+    us_alias_match = _resolve_us_alias(raw, cleaned)
+    if us_alias_match:
+        return us_alias_match
+
+    # 純英文字母仍視為 Yahoo Finance 代號。
+    if re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,14}", cleaned):
+        download_price(cleaned, period="6mo")
+        return StockIdentity(
+            raw=raw,
+            ticker=cleaned,
+            name=fetch_yahoo_name(cleaned),
+            market="美股／其他",
         )
 
-    ticker = cleaned
-    download_price(ticker, period="6mo")
-    return StockIdentity(
-        raw=raw,
-        ticker=ticker,
-        name=fetch_yahoo_name(ticker),
-        market="美股／其他",
+    raise ValueError(
+        "找不到符合的股票。請輸入完整股票名稱或股票代號。"
     )
 
 

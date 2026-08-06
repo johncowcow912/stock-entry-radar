@@ -48,19 +48,19 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("📊 台美股 AI 投資助理 4.1.2")
+st.title("📊 台美股 AI 投資助理 4.1.3")
 st.caption(
     "動態權重評分、分批進場計畫、鉅亨新聞標題追蹤與專業技術圖表｜僅供研究"
 )
 
 with st.sidebar:
     st.header("⚙️ 分析設定")
-    st.info("台股只要輸入代號，系統會自動判斷上市或上櫃。")
+    st.info("可直接輸入股票名稱或代號；系統會自動轉換並判斷市場。")
     watchlist = st.text_area(
         "我的自選股",
         value=st.session_state.get("watchlist_41", DEFAULT_WATCHLIST),
         height=220,
-        help="每行輸入一檔。台股直接輸入2330，美股輸入AAPL。",
+        help="例如：台積電、2330、群創、主動野村台灣50、輝達、NVDA。",
     )
     st.session_state["watchlist_41"] = watchlist
 
@@ -226,7 +226,10 @@ def match_canonical_ticker(raw_ticker: str, analyses):
             if normalized_name == analysis_name:
                 return canonical
 
-    return cleaned or raw_text
+    try:
+        return resolve_stock(raw_text).ticker
+    except Exception:
+        return cleaned or raw_text
 
 
 def standardize_portfolio_frame(frame: pd.DataFrame, analyses):
@@ -854,6 +857,11 @@ with tab_portfolio:
 with tab_help:
     st.markdown(
         """
+### 4.1.3 的核心改進
+
+0. **名稱與代號雙向辨識**  
+   可輸入「台積電」「群創」「主動野村台灣50」「蘋果」「輝達」或股票代號。完整名稱會直接轉換；部分名稱只有一個結果時會自動選取，多個結果時會列出候選。
+
 ### 4.1.2 的核心改進
 
 0. **代號自動辨識與中文名稱**  
