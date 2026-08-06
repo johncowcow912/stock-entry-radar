@@ -48,7 +48,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("📊 台美股 AI 投資助理 4.1.3")
+st.title("📊 台美股 AI 投資助理 4.1.4")
 st.caption(
     "動態權重評分、分批進場計畫、鉅亨新聞標題追蹤與專業技術圖表｜僅供研究"
 )
@@ -373,6 +373,45 @@ def read_portfolio_csv(file_bytes: bytes, analyses):
     )
 
 
+
+def get_or_analyze_portfolio_stock(raw_value, analyses):
+    """Resolve a portfolio name/code and analyze it even if it is not in the sidebar watchlist."""
+    identity = resolve_stock(str(raw_value))
+
+    matched = next(
+        (
+            item
+            for item in analyses
+            if item["analysis"].ticker == identity.ticker
+        ),
+        None,
+    )
+    if matched:
+        return identity, matched, None
+
+    cache = st.session_state.setdefault("portfolio_analysis_cache_414", {})
+    if identity.ticker in cache:
+        return identity, cache[identity.ticker], None
+
+    try:
+        analysis = analyze_stock(
+            identity.ticker,
+            name=identity.name,
+            market_name=identity.market,
+        )
+        plan = build_trade_plan(analysis)
+        item = {
+            "analysis": analysis,
+            "plan": plan,
+            "summary": build_summary(analysis, plan),
+        }
+        cache[identity.ticker] = item
+        st.session_state["portfolio_analysis_cache_414"] = cache
+        return identity, item, None
+    except Exception as exc:
+        return identity, None, str(exc)
+
+
 if run:
     raw_tokens = [
         value.strip()
@@ -671,7 +710,7 @@ with tab_news:
 with tab_portfolio:
     st.subheader("💼 持股追蹤")
     st.caption(
-        "可上傳本系統CSV或常見券商庫存CSV；程式會嘗試辨識股票代碼、成本與股數。"
+        "上傳券商CSV後，持股會自動辨識名稱與代號，並直接抓取行情及分析，不必逐檔加入左側自選股。"
     )
 
     uploaded = st.file_uploader(
@@ -730,7 +769,7 @@ with tab_portfolio:
 
     with st.form("portfolio_form", clear_on_submit=True):
         c1, c2, c3 = st.columns(3)
-        ticker_value = c1.text_input("股票代碼")
+        ticker_value = c1.text_input("股票名稱或代號")
         cost_value = c2.number_input("買進成本", min_value=0.0)
         shares_value = c3.number_input("股數", min_value=0.0)
         submitted = st.form_submit_button("加入持股")
@@ -755,51 +794,86 @@ with tab_portfolio:
     if portfolio.empty:
         st.info("尚未加入可辨識的持股。")
     else:
+        if st.button("同步全部持股到左側自選股"):
+            existing = [
+                value.strip()
+                for value in st.session_state.get("watchlist_41", "").splitlines()
+                if value.strip()
+            ]
+            additions = []
+            for raw_value in portfolio["股票"].tolist():
+                try:
+                    identity = resolve_stock(str(raw_value))
+                    additions.append(identity.name)
+                except Exception:
+                    additions.append(str(raw_value))
+
+            merged = []
+            seen = set()
+            for value in existing + additions:
+                key = normalize_security_name(value)
+                if key and key not in seen:
+                    seen.add(key)
+                    merged.append(value)
+
+            st.session_state["watchlist_41"] = "\n".join(merged)
+            st.success("持股已同步到左側自選股；按下『更新全部分析』即可納入首頁排行榜。")
+
         output = []
-        for _, row in portfolio.iterrows():
+        analysis_errors = []
+        progress = st.progress(0)
+        status = st.empty()
+
+        total_holdings = len(portfolio)
+        for index, (_, row) in enumerate(portfolio.iterrows()):
+            raw_stock = row.get("股票")
+            status.write(f"正在更新持股行情：{raw_stock}")
+
             try:
-                ticker = match_canonical_ticker(row.get("股票"), analyses)
                 cost = parse_number(row.get("買進成本"))
                 shares = parse_number(row.get("股數"))
 
-                if not ticker or cost is None or shares is None:
-                    continue
-                if cost <= 0 or shares <= 0:
+                if cost is None or shares is None or cost <= 0 or shares <= 0:
+                    analysis_errors.append(f"{raw_stock}：成本或股數無效")
                     continue
 
-                matched = next(
-                    (
-                        item
-                        for item in analyses
-                        if item["analysis"].ticker == ticker
-                    ),
-                    None,
+                identity, matched, analysis_error = get_or_analyze_portfolio_stock(
+                    raw_stock,
+                    analyses,
                 )
+
+                ticker = identity.ticker
+                display_name = identity.name
 
                 if matched:
                     current = matched["analysis"].price
                     score = matched["analysis"].total_score
                     pnl_percent = (current / cost - 1) * 100
                     pnl_amount = (current - cost) * shares
+                    plan = matched["plan"]
 
                     if pnl_percent > 0 and score >= 68:
-                        advice = "續抱並逐步提高停利"
+                        advice = "續抱，並依停利計畫逐步保護獲利"
                     elif pnl_percent < 0 and score < 55:
-                        advice = "風險升高，檢查原訂停損"
+                        advice = "風險升高，請檢查原訂停損"
+                    elif score >= 68:
+                        advice = "趨勢尚可，續觀察但不急著加碼"
                     else:
-                        advice = "續觀察，不急著加碼"
+                        advice = "條件普通，先控制部位"
+
+                    stop_reference = round(plan.stop_loss, 2)
                 else:
                     current = None
                     score = None
                     pnl_percent = None
                     pnl_amount = None
-                    advice = "請先把此股票加入左側自選股"
-
-                display_name = (
-                    matched["analysis"].name
-                    if matched
-                    else str(row.get("股票", ticker))
-                )
+                    stop_reference = "無資料"
+                    advice = (
+                        f"行情分析失敗：{analysis_error}"
+                        if analysis_error
+                        else "暫時無法取得行情"
+                    )
+                    analysis_errors.append(f"{display_name}（{ticker}）：{advice}")
 
                 output.append(
                     {
@@ -827,36 +901,67 @@ with tab_portfolio:
                             if score is not None
                             else "無資料"
                         ),
+                        "停損參考": stop_reference,
                         "判讀": advice,
                     }
                 )
-            except Exception:
-                continue
+            except Exception as exc:
+                analysis_errors.append(f"{raw_stock}：{exc}")
+            finally:
+                progress.progress((index + 1) / max(1, total_holdings))
+
+        status.empty()
 
         if output:
+            portfolio_output = pd.DataFrame(output)
             st.dataframe(
-                pd.DataFrame(output),
+                portfolio_output,
                 hide_index=True,
                 use_container_width=True,
             )
+
+            valid_pnl = pd.to_numeric(
+                portfolio_output["未實現損益"],
+                errors="coerce",
+            ).dropna()
+            if not valid_pnl.empty:
+                m1, m2, m3 = st.columns(3)
+                m1.metric("持股檔數", len(portfolio_output))
+                m2.metric("合計未實現損益", f"{valid_pnl.sum():,.0f}")
+                m3.metric(
+                    "有行情資料",
+                    f"{portfolio_output['最新價'].ne('無資料').sum()}/{len(portfolio_output)}",
+                )
+
             st.download_button(
                 "下載標準格式持股CSV",
                 portfolio.to_csv(index=False).encode("utf-8-sig"),
-                "my_portfolio_4_1_1.csv",
+                "my_portfolio_4_1_4.csv",
                 "text/csv",
             )
         else:
             st.warning("持股資料列存在，但沒有可供計算的有效內容。")
 
+        if analysis_errors:
+            with st.expander("部分持股的資料取得狀況"):
+                for message in analysis_errors:
+                    st.write("• " + message)
+
         if st.button("清除全部持股"):
             st.session_state["portfolio_41"] = pd.DataFrame(
                 columns=["股票", "買進成本", "股數"]
             )
+            st.session_state["portfolio_analysis_cache_414"] = {}
             st.rerun()
 
 with tab_help:
     st.markdown(
         """
+### 4.1.4 的核心改進
+
+0. **持股自動分析**  
+   券商CSV匯入後，每一檔持股都會自動辨識名稱與市場、抓取最新價、計算報酬率及綜合分數，不必先加入左側自選股。
+
 ### 4.1.3 的核心改進
 
 0. **名稱與代號雙向辨識**  

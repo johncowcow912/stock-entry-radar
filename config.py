@@ -1,4 +1,4 @@
-APP_TITLE = "台美股 AI 投資助理 4.1.3"
+APP_TITLE = "台美股 AI 投資助理 4.1.4"
 DEFAULT_WATCHLIST = """台積電
 鴻海
 力積電
