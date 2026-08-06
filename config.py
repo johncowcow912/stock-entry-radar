@@ -1,4 +1,4 @@
-APP_TITLE = "台美股 AI 投資助理 4.1"
+APP_TITLE = "台美股 AI 投資助理 4.1.1"
 DEFAULT_WATCHLIST = """2330.TW
 2317.TW
 6770.TW

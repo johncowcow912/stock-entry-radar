@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+import re
+from io import BytesIO
 
 import pandas as pd
 import streamlit as st
@@ -46,7 +48,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("📊 台美股 AI 投資助理 4.1")
+st.title("📊 台美股 AI 投資助理 4.1.1")
 st.caption(
     "動態權重評分、分批進場計畫、鉅亨新聞標題追蹤與專業技術圖表｜僅供研究"
 )
@@ -94,6 +96,253 @@ def calculate_position(capital_value, risk_percent, price, stop):
     shares_by_capital = math.floor(capital_value * 0.30 / price)
     shares = max(0, min(shares_by_risk, shares_by_capital))
     return shares, shares * price
+
+
+PORTFOLIO_COLUMN_ALIASES = {
+    "ticker": [
+        "股票", "股票代碼", "股票代號", "證券代碼", "證券代號",
+        "商品代碼", "商品代號", "標的代碼", "標的代號",
+        "代碼", "代號", "symbol", "ticker",
+    ],
+    "unit_cost": [
+        "買進成本", "平均成本", "成本均價", "成本價", "持有成本",
+        "單位成本", "成交均價", "平均買價", "avgcost", "averagecost",
+    ],
+    "total_cost": [
+        "成本金額", "總成本", "投資成本", "持有成本金額",
+        "costamount", "totalcost",
+    ],
+    "shares": [
+        "股數", "持有股數", "庫存股數", "庫存數量", "持有數量",
+        "剩餘股數", "可用股數", "數量", "quantity", "shares", "qty",
+    ],
+}
+
+
+def normalize_header(value) -> str:
+    text = str(value).replace("\ufeff", "").strip().lower()
+    return re.sub(r"[\s_\-－—（）()\[\]【】/:：]+", "", text)
+
+
+def find_portfolio_column(columns, aliases):
+    normalized_columns = {
+        column: normalize_header(column)
+        for column in columns
+    }
+    normalized_aliases = [normalize_header(alias) for alias in aliases]
+
+    for column, normalized in normalized_columns.items():
+        if normalized in normalized_aliases:
+            return column
+
+    for alias in normalized_aliases:
+        if len(alias) < 2:
+            continue
+        for column, normalized in normalized_columns.items():
+            if alias in normalized or normalized in alias:
+                return column
+
+    return None
+
+
+def parse_number(value):
+    if pd.isna(value):
+        return None
+
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none", "-", "--"}:
+        return None
+
+    negative = text.startswith("(") and text.endswith(")")
+    text = (
+        text.replace(",", "")
+        .replace("元", "")
+        .replace("$", "")
+        .replace("NTD", "")
+        .replace("USD", "")
+        .replace("%", "")
+        .replace("(", "")
+        .replace(")", "")
+    )
+
+    match = re.search(r"-?\d+(?:\.\d+)?", text)
+    if not match:
+        return None
+
+    number = float(match.group())
+    return -abs(number) if negative else number
+
+
+def clean_ticker(value) -> str:
+    if pd.isna(value):
+        return ""
+
+    text = str(value).upper().strip()
+    text = text.replace('="', "").replace('"', "").replace("'", "")
+
+    taiwan_code = re.search(r"(?<!\d)(\d{4,6})(?!\d)", text)
+    if taiwan_code:
+        return taiwan_code.group(1)
+
+    us_symbol = re.search(r"(?<![A-Z])([A-Z]{1,6})(?![A-Z])", text)
+    if us_symbol:
+        return us_symbol.group(1)
+
+    return re.sub(r"\s+", "", text)
+
+
+def match_canonical_ticker(raw_ticker: str, analyses):
+    cleaned = clean_ticker(raw_ticker)
+    cleaned_base = cleaned.split(".")[0]
+
+    for item in analyses:
+        canonical = item["analysis"].ticker.upper()
+        canonical_base = canonical.split(".")[0]
+        if cleaned == canonical or cleaned_base == canonical_base:
+            return canonical
+
+    return cleaned
+
+
+def standardize_portfolio_frame(frame: pd.DataFrame, analyses):
+    if frame is None or frame.empty:
+        return (
+            pd.DataFrame(columns=["股票", "買進成本", "股數"]),
+            {},
+            None,
+        )
+
+    ticker_column = find_portfolio_column(
+        frame.columns,
+        PORTFOLIO_COLUMN_ALIASES["ticker"],
+    )
+    unit_cost_column = find_portfolio_column(
+        frame.columns,
+        PORTFOLIO_COLUMN_ALIASES["unit_cost"],
+    )
+    total_cost_column = find_portfolio_column(
+        frame.columns,
+        PORTFOLIO_COLUMN_ALIASES["total_cost"],
+    )
+    shares_column = find_portfolio_column(
+        frame.columns,
+        PORTFOLIO_COLUMN_ALIASES["shares"],
+    )
+
+    mapping = {
+        "股票": ticker_column,
+        "買進成本": unit_cost_column or total_cost_column,
+        "股數": shares_column,
+    }
+
+    if not ticker_column or not shares_column or not (unit_cost_column or total_cost_column):
+        missing = [
+            label
+            for label, column in mapping.items()
+            if column is None
+        ]
+        return None, mapping, "無法辨識必要欄位：" + "、".join(missing)
+
+    rows = []
+    for _, row in frame.iterrows():
+        ticker = match_canonical_ticker(row.get(ticker_column), analyses)
+        shares = parse_number(row.get(shares_column))
+
+        if unit_cost_column:
+            cost = parse_number(row.get(unit_cost_column))
+        else:
+            total_cost = parse_number(row.get(total_cost_column))
+            cost = (
+                total_cost / shares
+                if total_cost is not None and shares not in (None, 0)
+                else None
+            )
+
+        if not ticker or cost is None or shares is None:
+            continue
+        if cost <= 0 or shares <= 0:
+            continue
+
+        rows.append(
+            {
+                "股票": ticker,
+                "買進成本": float(cost),
+                "股數": float(shares),
+            }
+        )
+
+    if not rows:
+        return None, mapping, "找到欄位，但沒有可用的持股資料列。"
+
+    standardized = pd.DataFrame(rows)
+    standardized = (
+        standardized.groupby("股票", as_index=False)
+        .apply(
+            lambda group: pd.Series(
+                {
+                    "買進成本": (
+                        (group["買進成本"] * group["股數"]).sum()
+                        / group["股數"].sum()
+                    ),
+                    "股數": group["股數"].sum(),
+                }
+            ),
+            include_groups=False,
+        )
+        .reset_index()
+    )
+
+    if "level_0" in standardized.columns:
+        standardized = standardized.drop(columns=["level_0"])
+
+    return standardized[["股票", "買進成本", "股數"]], mapping, None
+
+
+def read_portfolio_csv(file_bytes: bytes, analyses):
+    best_frame = None
+    best_mapping = {}
+    best_score = -1
+    last_columns = []
+
+    for encoding in ["utf-8-sig", "utf-8", "cp950", "big5"]:
+        for header_row in range(0, 12):
+            try:
+                candidate = pd.read_csv(
+                    BytesIO(file_bytes),
+                    encoding=encoding,
+                    header=header_row,
+                    sep=None,
+                    engine="python",
+                    on_bad_lines="skip",
+                )
+            except Exception:
+                continue
+
+            candidate = candidate.dropna(axis=1, how="all")
+            if candidate.empty:
+                continue
+
+            last_columns = [str(column) for column in candidate.columns]
+            standardized, mapping, error = standardize_portfolio_frame(
+                candidate,
+                analyses,
+            )
+            score = sum(column is not None for column in mapping.values())
+
+            if score > best_score:
+                best_score = score
+                best_frame = standardized
+                best_mapping = mapping
+
+            if error is None and standardized is not None:
+                return standardized, mapping, None, last_columns
+
+    return (
+        best_frame,
+        best_mapping,
+        "券商CSV欄位無法自動對應，請查看偵測到的欄位名稱。",
+        last_columns,
+    )
 
 
 if run:
@@ -358,19 +607,63 @@ with tab_news:
 
 with tab_portfolio:
     st.subheader("💼 持股追蹤")
-    st.caption("持股只保存在目前工作階段；請使用CSV下載備份。")
+    st.caption(
+        "可上傳本系統CSV或常見券商庫存CSV；程式會嘗試辨識股票代碼、成本與股數。"
+    )
 
-    uploaded = st.file_uploader("上傳持股CSV", type=["csv"])
+    uploaded = st.file_uploader(
+        "上傳持股CSV",
+        type=["csv"],
+        help="支援 UTF-8、Big5、CP950，並會自動嘗試前12列作為標題列。",
+    )
+
     if uploaded is not None:
         try:
-            st.session_state["portfolio_41"] = pd.read_csv(uploaded)
-        except Exception:
-            st.error("CSV格式無法讀取。")
+            standardized, mapping, import_error, detected_columns = read_portfolio_csv(
+                uploaded.getvalue(),
+                analyses,
+            )
 
-    portfolio = st.session_state.get(
+            if import_error is None and standardized is not None:
+                st.session_state["portfolio_41"] = standardized
+                mapped_text = "、".join(
+                    f"{target}←{source}"
+                    for target, source in mapping.items()
+                    if source is not None
+                )
+                st.success(f"持股CSV匯入成功：{mapped_text}")
+            else:
+                st.warning(import_error or "持股CSV無法匯入。")
+                if mapping:
+                    st.write(
+                        "目前辨識結果：",
+                        {
+                            target: source or "未辨識"
+                            for target, source in mapping.items()
+                        },
+                    )
+                if detected_columns:
+                    st.caption(
+                        "偵測到的欄位：" + "、".join(detected_columns[:30])
+                    )
+                st.info(
+                    "仍可使用下方表單手動加入持股；程式不會因CSV格式不同而中斷。"
+                )
+        except Exception as exc:
+            st.warning(f"CSV格式無法讀取：{exc}")
+
+    portfolio_state = st.session_state.get(
         "portfolio_41",
         pd.DataFrame(columns=["股票", "買進成本", "股數"]),
     )
+
+    portfolio, _, state_error = standardize_portfolio_frame(
+        portfolio_state,
+        analyses,
+    )
+    if state_error:
+        portfolio = pd.DataFrame(columns=["股票", "買進成本", "股數"])
+        st.session_state["portfolio_41"] = portfolio
 
     with st.form("portfolio_form", clear_on_submit=True):
         c1, c2, c3 = st.columns(3)
@@ -380,77 +673,116 @@ with tab_portfolio:
         submitted = st.form_submit_button("加入持股")
 
         if submitted and ticker_value and cost_value > 0 and shares_value > 0:
+            canonical_ticker = match_canonical_ticker(ticker_value, analyses)
             new_row = pd.DataFrame(
                 [{
-                    "股票": ticker_value.upper().strip(),
+                    "股票": canonical_ticker,
                     "買進成本": cost_value,
                     "股數": shares_value,
                 }]
             )
-            portfolio = pd.concat([portfolio, new_row], ignore_index=True)
+            combined = pd.concat([portfolio, new_row], ignore_index=True)
+            portfolio, _, _ = standardize_portfolio_frame(
+                combined,
+                analyses,
+            )
             st.session_state["portfolio_41"] = portfolio
             st.rerun()
 
     if portfolio.empty:
-        st.info("尚未加入持股。")
+        st.info("尚未加入可辨識的持股。")
     else:
         output = []
         for _, row in portfolio.iterrows():
-            ticker = str(row["股票"]).upper().strip()
-            cost = float(row["買進成本"])
-            shares = float(row["股數"])
-            matched = next(
-                (
-                    item
-                    for item in analyses
-                    if item["analysis"].ticker == ticker
-                ),
-                None,
-            )
+            try:
+                ticker = match_canonical_ticker(row.get("股票"), analyses)
+                cost = parse_number(row.get("買進成本"))
+                shares = parse_number(row.get("股數"))
 
-            if matched:
-                current = matched["analysis"].price
-                score = matched["analysis"].total_score
-                pnl_percent = (current / cost - 1) * 100
-                if pnl_percent > 0 and score >= 68:
-                    advice = "續抱並逐步提高停利"
-                elif pnl_percent < 0 and score < 55:
-                    advice = "風險升高，檢查原訂停損"
-                else:
-                    advice = "續觀察，不急著加碼"
-            else:
-                current = None
-                score = None
-                pnl_percent = None
-                advice = "請先把此股票加入左側自選股"
+                if not ticker or cost is None or shares is None:
+                    continue
+                if cost <= 0 or shares <= 0:
+                    continue
 
-            output.append(
-                {
-                    "股票": ticker,
-                    "買進成本": round(cost, 2),
-                    "股數": shares,
-                    "最新價": round(current, 2) if current is not None else "無資料",
-                    "報酬率": (
-                        f"{pnl_percent:.1f}%"
-                        if pnl_percent is not None
-                        else "無資料"
+                matched = next(
+                    (
+                        item
+                        for item in analyses
+                        if item["analysis"].ticker == ticker
                     ),
-                    "綜合分數": score if score is not None else "無資料",
-                    "判讀": advice,
-                }
-            )
+                    None,
+                )
 
-        st.dataframe(
-            pd.DataFrame(output),
-            hide_index=True,
-            use_container_width=True,
-        )
-        st.download_button(
-            "下載持股CSV",
-            portfolio.to_csv(index=False).encode("utf-8-sig"),
-            "my_portfolio_4_1.csv",
-            "text/csv",
-        )
+                if matched:
+                    current = matched["analysis"].price
+                    score = matched["analysis"].total_score
+                    pnl_percent = (current / cost - 1) * 100
+                    pnl_amount = (current - cost) * shares
+
+                    if pnl_percent > 0 and score >= 68:
+                        advice = "續抱並逐步提高停利"
+                    elif pnl_percent < 0 and score < 55:
+                        advice = "風險升高，檢查原訂停損"
+                    else:
+                        advice = "續觀察，不急著加碼"
+                else:
+                    current = None
+                    score = None
+                    pnl_percent = None
+                    pnl_amount = None
+                    advice = "請先把此股票加入左側自選股"
+
+                output.append(
+                    {
+                        "股票": ticker,
+                        "買進成本": round(cost, 2),
+                        "股數": shares,
+                        "最新價": (
+                            round(current, 2)
+                            if current is not None
+                            else "無資料"
+                        ),
+                        "報酬率": (
+                            f"{pnl_percent:.1f}%"
+                            if pnl_percent is not None
+                            else "無資料"
+                        ),
+                        "未實現損益": (
+                            round(pnl_amount, 0)
+                            if pnl_amount is not None
+                            else "無資料"
+                        ),
+                        "綜合分數": (
+                            score
+                            if score is not None
+                            else "無資料"
+                        ),
+                        "判讀": advice,
+                    }
+                )
+            except Exception:
+                continue
+
+        if output:
+            st.dataframe(
+                pd.DataFrame(output),
+                hide_index=True,
+                use_container_width=True,
+            )
+            st.download_button(
+                "下載標準格式持股CSV",
+                portfolio.to_csv(index=False).encode("utf-8-sig"),
+                "my_portfolio_4_1_1.csv",
+                "text/csv",
+            )
+        else:
+            st.warning("持股資料列存在，但沒有可供計算的有效內容。")
+
+        if st.button("清除全部持股"):
+            st.session_state["portfolio_41"] = pd.DataFrame(
+                columns=["股票", "買進成本", "股數"]
+            )
+            st.rerun()
 
 with tab_help:
     st.markdown(
