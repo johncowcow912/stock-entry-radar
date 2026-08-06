@@ -1,8 +1,8 @@
+
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
-from typing import Optional
+import math
 
 import numpy as np
 import pandas as pd
@@ -13,22 +13,22 @@ import yfinance as yf
 @dataclass
 class SignalResult:
     ticker: str
-    name: str
     market: str
     price: float
     score: int
     action: str
+    buy_ratio: int
     stop_loss: float
+    take_profit_1: float
+    take_profit_2: float
     risk_pct: float
     reasons: list[str]
+    warnings: list[str]
     data: pd.DataFrame
 
 
 def normalize_ticker(raw: str, market: str) -> str:
     ticker = raw.strip().upper()
-    if not ticker:
-        return ticker
-
     if market == "台股上市" and "." not in ticker:
         return f"{ticker}.TW"
     if market == "台股上櫃" and "." not in ticker:
@@ -36,6 +36,15 @@ def normalize_ticker(raw: str, market: str) -> str:
     return ticker
 
 
+def classify_market(ticker: str) -> str:
+    if ticker.endswith(".TW"):
+        return "台股上市"
+    if ticker.endswith(".TWO"):
+        return "台股上櫃"
+    return "美股／其他"
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
 def download_data(ticker: str, period: str = "2y") -> pd.DataFrame:
     df = yf.download(
         ticker,
@@ -45,26 +54,19 @@ def download_data(ticker: str, period: str = "2y") -> pd.DataFrame:
         progress=False,
         threads=False,
     )
-
     if df.empty:
-        raise ValueError("查無資料，請確認股票代碼或稍後再試。")
-
+        raise ValueError("查無行情，請確認股票代碼。")
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
-
-    required = {"Open", "High", "Low", "Close", "Volume"}
-    missing = required.difference(df.columns)
-    if missing:
-        raise ValueError(f"資料欄位不足：{', '.join(sorted(missing))}")
-
     return df.dropna(subset=["Close"]).copy()
 
 
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
-
+    out["MA5"] = out["Close"].rolling(5).mean()
     out["MA20"] = out["Close"].rolling(20).mean()
     out["MA60"] = out["Close"].rolling(60).mean()
+    out["MA120"] = out["Close"].rolling(120).mean()
     out["VOL20"] = out["Volume"].rolling(20).mean()
 
     delta = out["Close"].diff()
@@ -73,14 +75,12 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     avg_gain = gain.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
     avg_loss = loss.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
     rs = avg_gain / avg_loss.replace(0, np.nan)
-    out["RSI14"] = 100 - (100 / (1 + rs))
-    out["RSI14"] = out["RSI14"].fillna(100)
+    out["RSI14"] = (100 - 100 / (1 + rs)).fillna(100)
 
     ema12 = out["Close"].ewm(span=12, adjust=False).mean()
     ema26 = out["Close"].ewm(span=26, adjust=False).mean()
     out["MACD"] = ema12 - ema26
     out["MACD_SIGNAL"] = out["MACD"].ewm(span=9, adjust=False).mean()
-    out["MACD_HIST"] = out["MACD"] - out["MACD_SIGNAL"]
 
     prev_close = out["Close"].shift(1)
     tr = pd.concat(
@@ -92,251 +92,273 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
         axis=1,
     ).max(axis=1)
     out["ATR14"] = tr.rolling(14).mean()
-
     out["HIGH20_PREV"] = out["High"].rolling(20).max().shift(1)
     out["LOW20"] = out["Low"].rolling(20).min()
-
     return out.dropna().copy()
 
 
-def classify_market(ticker: str) -> str:
-    if ticker.endswith(".TW"):
-        return "台股上市"
-    if ticker.endswith(".TWO"):
-        return "台股上櫃"
-    return "美股／其他"
+def market_index_for(ticker: str) -> str:
+    return "^TWII" if ticker.endswith((".TW", ".TWO")) else "^GSPC"
 
 
-def score_stock(ticker: str, market_index: Optional[str] = None) -> SignalResult:
-    raw = download_data(ticker)
-    df = add_indicators(raw)
-
-    if len(df) < 5:
-        raise ValueError("有效歷史資料不足，無法計算訊號。")
-
-    latest = df.iloc[-1]
-    prev = df.iloc[-2]
+def score_market(index_ticker: str) -> tuple[int, list[str], list[str]]:
     score = 0
-    reasons: list[str] = []
+    reasons, warnings = [], []
+    try:
+        idx = add_indicators(download_data(index_ticker))
+        latest, prev = idx.iloc[-1], idx.iloc[-2]
+        if latest["Close"] > latest["MA60"]:
+            score += 10
+            reasons.append("大盤站上60日均線")
+        else:
+            warnings.append("大盤在60日均線下方")
+        if latest["MA20"] > prev["MA20"]:
+            score += 6
+            reasons.append("大盤20日均線向上")
+        if latest["Close"] > latest["MA20"]:
+            score += 4
+            reasons.append("大盤站上20日均線")
+    except Exception:
+        warnings.append("大盤資料暫時無法取得")
+    return score, reasons, warnings
 
-    # 趨勢：最高 30 分
+
+def score_stock(ticker: str, use_market_filter: bool = True) -> SignalResult:
+    df = add_indicators(download_data(ticker))
+    latest, prev = df.iloc[-1], df.iloc[-2]
+
+    score = 0
+    reasons, warnings = [], []
+
     if latest["Close"] > latest["MA20"]:
         score += 10
         reasons.append("股價站上20日均線")
+    else:
+        warnings.append("股價在20日均線下方")
+
     if latest["Close"] > latest["MA60"]:
         score += 10
         reasons.append("股價站上60日均線")
+    else:
+        warnings.append("股價在60日均線下方")
+
     if latest["MA20"] > prev["MA20"]:
         score += 10
         reasons.append("20日均線向上")
+    else:
+        warnings.append("20日均線尚未轉強")
 
-    # 動能：最高 25 分
     rsi = float(latest["RSI14"])
     if 45 <= rsi <= 65:
         score += 15
-        reasons.append(f"RSI位於健康區間（{rsi:.1f}）")
+        reasons.append(f"RSI健康（{rsi:.1f}）")
     elif 35 <= rsi < 45:
         score += 10
-        reasons.append(f"RSI自相對低檔區觀察（{rsi:.1f}）")
+        reasons.append(f"RSI接近低檔（{rsi:.1f}）")
     elif 65 < rsi <= 72:
         score += 5
-        reasons.append(f"RSI偏強但接近過熱（{rsi:.1f}）")
+        warnings.append(f"RSI偏高（{rsi:.1f}）")
     else:
-        reasons.append(f"RSI不在理想區間（{rsi:.1f}）")
+        warnings.append(f"RSI不理想（{rsi:.1f}）")
 
     if latest["MACD"] > latest["MACD_SIGNAL"]:
         score += 10
-        reasons.append("MACD位於多方訊號")
+        reasons.append("MACD維持多方")
+    else:
+        warnings.append("MACD尚未轉多")
 
-    # 成交量與突破：最高 25 分
     if latest["Volume"] > latest["VOL20"] * 1.2:
         score += 10
-        reasons.append("成交量高於20日均量20%以上")
+        reasons.append("成交量明顯放大")
     elif latest["Volume"] > latest["VOL20"]:
         score += 5
         reasons.append("成交量高於20日均量")
+    else:
+        warnings.append("成交量未放大")
 
     if latest["Close"] > latest["HIGH20_PREV"]:
         score += 15
-        reasons.append("收盤突破前20日高點")
+        reasons.append("突破前20日高點")
     elif latest["Close"] >= latest["MA20"] * 0.98:
         score += 8
-        reasons.append("股價接近20日均線支撐")
+        reasons.append("接近20日均線支撐")
+    else:
+        warnings.append("尚未突破或有效回測")
 
-    # 大盤濾網：最高 20 分
-    if market_index:
-        try:
-            idx = add_indicators(download_data(market_index))
-            idx_latest = idx.iloc[-1]
-            if idx_latest["Close"] > idx_latest["MA60"]:
-                score += 12
-                reasons.append("所屬大盤站上60日均線")
-            if idx_latest["MA20"] > idx.iloc[-2]["MA20"]:
-                score += 8
-                reasons.append("所屬大盤20日均線向上")
-        except Exception:
-            reasons.append("大盤資料暫時無法取得，未計入大盤分數")
+    if use_market_filter:
+        m_score, m_reasons, m_warnings = score_market(market_index_for(ticker))
+        score += m_score
+        reasons.extend(m_reasons)
+        warnings.extend(m_warnings)
 
     score = int(max(0, min(100, score)))
 
     atr_stop = latest["Close"] - 2 * latest["ATR14"]
     swing_stop = latest["LOW20"] * 0.99
-    stop_loss = max(atr_stop, swing_stop)
-    stop_loss = min(stop_loss, latest["Close"] * 0.99)
+    stop_loss = min(max(atr_stop, swing_stop), latest["Close"] * 0.99)
     risk_pct = max(0.0, (latest["Close"] - stop_loss) / latest["Close"] * 100)
 
-    if score >= 80:
-        action = "符合分批進場條件"
-    elif score >= 65:
-        action = "列入觀察，等待突破或回測"
-    elif score >= 50:
-        action = "訊號普通，暫不進場"
-    else:
-        action = "趨勢偏弱，避免承接"
+    one_r = latest["Close"] - stop_loss
+    take_profit_1 = latest["Close"] + 1.5 * one_r
+    take_profit_2 = latest["Close"] + 2.5 * one_r
 
-    name = ticker
-    try:
-        info = yf.Ticker(ticker).fast_info
-        name = getattr(info, "symbol", None) or ticker
-    except Exception:
-        pass
+    if score >= 85 and risk_pct <= 8 and rsi <= 72:
+        action, buy_ratio = "可考慮小量分批布局", 30
+    elif score >= 75:
+        action, buy_ratio = "條件偏多，等待回測或突破確認", 20
+    elif score >= 65:
+        action, buy_ratio = "列入觀察，暫不追價", 10
+    elif score >= 50:
+        action, buy_ratio = "訊號普通，先等待", 0
+    else:
+        action, buy_ratio = "趨勢偏弱，避免承接", 0
+
+    if risk_pct > 10:
+        warnings.append("停損距離超過10%，波動較高")
+        buy_ratio = min(buy_ratio, 10)
 
     return SignalResult(
         ticker=ticker,
-        name=name,
         market=classify_market(ticker),
         price=float(latest["Close"]),
         score=score,
         action=action,
+        buy_ratio=buy_ratio,
         stop_loss=float(stop_loss),
+        take_profit_1=float(take_profit_1),
+        take_profit_2=float(take_profit_2),
         risk_pct=float(risk_pct),
         reasons=reasons,
+        warnings=warnings,
         data=df,
     )
 
 
-def backtest(df: pd.DataFrame, entry_score: int = 80, hold_days: int = 20) -> dict:
-    work = df.copy()
-    signals = []
-
-    for i in range(1, len(work) - hold_days):
-        row = work.iloc[i]
-        prev = work.iloc[i - 1]
-        s = 0
-
-        s += 10 if row["Close"] > row["MA20"] else 0
-        s += 10 if row["Close"] > row["MA60"] else 0
-        s += 10 if row["MA20"] > prev["MA20"] else 0
-
-        if 45 <= row["RSI14"] <= 65:
-            s += 15
-        elif 35 <= row["RSI14"] < 45:
-            s += 10
-        elif 65 < row["RSI14"] <= 72:
-            s += 5
-
-        s += 10 if row["MACD"] > row["MACD_SIGNAL"] else 0
-        s += 10 if row["Volume"] > row["VOL20"] * 1.2 else (5 if row["Volume"] > row["VOL20"] else 0)
-        s += 15 if row["Close"] > row["HIGH20_PREV"] else (8 if row["Close"] >= row["MA20"] * 0.98 else 0)
-
-        if s >= entry_score:
-            entry = float(row["Close"])
-            exit_price = float(work.iloc[i + hold_days]["Close"])
-            ret = (exit_price / entry - 1) * 100
-            signals.append(ret)
-
-    if not signals:
-        return {"trades": 0, "win_rate": 0.0, "avg_return": 0.0, "total_compound": 0.0}
-
-    arr = np.array(signals)
-    compound = (np.prod(1 + arr / 100) - 1) * 100
-    return {
-        "trades": int(len(arr)),
-        "win_rate": float((arr > 0).mean() * 100),
-        "avg_return": float(arr.mean()),
-        "total_compound": float(compound),
-    }
+def position_size(capital: float, risk_pct: float, price: float, stop_loss: float) -> tuple[int, float]:
+    if capital <= 0 or price <= stop_loss:
+        return 0, 0.0
+    max_loss = capital * risk_pct / 100
+    per_share_loss = price - stop_loss
+    shares = math.floor(max_loss / per_share_loss)
+    shares = min(shares, math.floor(capital * 0.30 / price))
+    return max(0, shares), max(0, shares) * price
 
 
-st.set_page_config(page_title="台美股進場雷達", page_icon="📈", layout="wide")
-st.title("📈 台美股進場雷達")
-st.caption("技術面評分、風險參考與簡易歷史回測；不構成投資建議。")
+st.set_page_config(page_title="台美股進場雷達 2.0", page_icon="📈", layout="wide")
+st.title("📈 台美股進場雷達 2.0")
+st.caption("自選股排行榜、分批進場、停損停利與資金控管｜僅供研究，不構成投資建議")
 
 with st.sidebar:
-    st.header("掃描設定")
-    market = st.selectbox("市場", ["美股", "台股上市", "台股上櫃"])
-    raw_tickers = st.text_area(
-        "股票代碼（每行或逗號分隔）",
-        value="AAPL\nMSFT\n2330.TW",
-        help="美股例如 AAPL；台股上市例如 2330 或 2330.TW；上櫃例如 6488 或 6488.TWO。",
+    st.header("⚙️ 掃描設定")
+    market = st.selectbox("輸入市場", ["自動判斷", "美股", "台股上市", "台股上櫃"])
+    watchlist = st.text_area(
+        "我的自選股",
+        value="2330.TW\n2317.TW\n6770.TW\nAAPL\nMSFT\nNVDA\nCRCL",
+        height=210,
     )
-    use_market_filter = st.checkbox("加入大盤趨勢濾網", value=True)
-    run = st.button("開始掃描", type="primary", use_container_width=True)
+    use_market = st.checkbox("加入大盤趨勢濾網", value=True)
+    capital = st.number_input("可運用資金", min_value=0.0, value=300000.0, step=10000.0)
+    per_trade_risk = st.slider("每筆最大可承受損失", 0.5, 3.0, 1.0, 0.5)
+    run = st.button("🔍 掃描全部自選股", type="primary", use_container_width=True)
 
 if run:
-    tokens = [x.strip() for x in raw_tickers.replace(",", "\n").splitlines() if x.strip()]
-    tickers = [normalize_ticker(t, market) for t in tokens]
+    tokens = [x.strip() for x in watchlist.replace(",", "\n").splitlines() if x.strip()]
+    tickers = []
+    for t in tokens:
+        if market == "台股上市":
+            tickers.append(normalize_ticker(t, "台股上市"))
+        elif market == "台股上櫃":
+            tickers.append(normalize_ticker(t, "台股上櫃"))
+        else:
+            tickers.append(t.upper())
 
-    if market == "美股":
-        market_index = "^GSPC" if use_market_filter else None
-    else:
-        market_index = "^TWII" if use_market_filter else None
-
-    results = []
-    errors = []
-
+    results, errors = [], []
     progress = st.progress(0)
-    for idx, ticker in enumerate(tickers):
+    for i, ticker in enumerate(tickers):
         try:
-            results.append(score_stock(ticker, market_index))
+            results.append(score_stock(ticker, use_market))
         except Exception as exc:
             errors.append(f"{ticker}: {exc}")
-        progress.progress((idx + 1) / max(1, len(tickers)))
+        progress.progress((i + 1) / max(1, len(tickers)))
 
-    if results:
-        summary = pd.DataFrame(
-            [
-                {
-                    "股票": r.ticker,
-                    "市場": r.market,
-                    "最新價": round(r.price, 2),
-                    "進場分數": r.score,
-                    "判定": r.action,
-                    "停損參考": round(r.stop_loss, 2),
-                    "風險幅度": f"{r.risk_pct:.1f}%",
-                }
-                for r in results
-            ]
-        ).sort_values("進場分數", ascending=False)
+    st.session_state["results"] = results
+    st.session_state["errors"] = errors
 
-        st.subheader("掃描結果")
-        st.dataframe(summary, use_container_width=True, hide_index=True)
+results = st.session_state.get("results", [])
+errors = st.session_state.get("errors", [])
 
-        csv = summary.to_csv(index=False).encode("utf-8-sig")
-        st.download_button("下載掃描結果 CSV", csv, "stock_signals.csv", "text/csv")
+tab1, tab2, tab3 = st.tabs(["🔥 今日排行榜", "🔎 單檔分析", "📘 使用說明"])
 
-        for r in sorted(results, key=lambda x: x.score, reverse=True):
+with tab1:
+    if not results:
+        st.info("請從左側輸入自選股並按下掃描。")
+    else:
+        ranked = sorted(results, key=lambda x: x.score, reverse=True)
+        df_summary = pd.DataFrame([
+            {
+                "排名": i + 1,
+                "股票": r.ticker,
+                "最新價": round(r.price, 2),
+                "分數": r.score,
+                "建議": r.action,
+                "首批比例": f"{r.buy_ratio}%",
+                "停損": round(r.stop_loss, 2),
+                "風險": f"{r.risk_pct:.1f}%",
+                "第一停利": round(r.take_profit_1, 2),
+            }
+            for i, r in enumerate(ranked)
+        ])
+        st.dataframe(df_summary, use_container_width=True, hide_index=True)
+
+        for r in ranked[:5]:
             with st.expander(f"{r.ticker}｜{r.score}分｜{r.action}"):
-                c1, c2, c3 = st.columns(3)
+                c1, c2, c3, c4 = st.columns(4)
                 c1.metric("最新價", f"{r.price:,.2f}")
-                c2.metric("進場分數", f"{r.score}/100")
-                c3.metric("停損參考", f"{r.stop_loss:,.2f}", f"-{r.risk_pct:.1f}%")
+                c2.metric("建議首批", f"{r.buy_ratio}%")
+                c3.metric("停損參考", f"{r.stop_loss:,.2f}")
+                c4.metric("第一停利", f"{r.take_profit_1:,.2f}")
 
-                st.write("判斷依據：" + "、".join(r.reasons))
+                shares, value = position_size(capital, per_trade_risk, r.price, r.stop_loss)
+                st.write(f"參考股數：**{shares:,} 股**｜參考部位：**{value:,.0f}**")
+                st.success("有利條件：" + "、".join(r.reasons))
+                if r.warnings:
+                    st.warning("風險提醒：" + "、".join(r.warnings))
+                st.line_chart(r.data[["Close", "MA20", "MA60"]].tail(180))
 
-                chart = r.data[["Close", "MA20", "MA60"]].tail(180)
-                st.line_chart(chart)
+with tab2:
+    if results:
+        selected = st.selectbox("選擇股票", [r.ticker for r in results])
+        r = next(x for x in results if x.ticker == selected)
+        st.subheader(f"{r.ticker} 詳細分析")
+        st.write(f"### {r.score}分｜{r.action}")
+        st.write(f"建議首批：**{r.buy_ratio}%**")
+        st.write(f"停損：**{r.stop_loss:.2f}**｜第一停利：**{r.take_profit_1:.2f}**｜第二停利：**{r.take_profit_2:.2f}**")
+        st.success("支持條件：" + "、".join(r.reasons))
+        if r.warnings:
+            st.warning("留意條件：" + "、".join(r.warnings))
+        st.line_chart(r.data[["Close", "MA5", "MA20", "MA60", "MA120"]].tail(240))
+    else:
+        st.info("先完成一次掃描。")
 
-                bt = backtest(r.data, entry_score=80, hold_days=20)
-                b1, b2, b3, b4 = st.columns(4)
-                b1.metric("歷史訊號次數", bt["trades"])
-                b2.metric("20日後勝率", f'{bt["win_rate"]:.1f}%')
-                b3.metric("平均報酬", f'{bt["avg_return"]:.2f}%')
-                b4.metric("訊號複利結果", f'{bt["total_compound"]:.2f}%')
+with tab3:
+    st.markdown("""
+### 2.0 新增功能
+- 自選股排行榜
+- 分批進場比例
+- 停損與兩段停利
+- 依資金估算參考股數
+- 每檔有利條件與風險提醒
+- 更適合手機查看的分頁介面
 
-                st.caption("回測未計入交易成本、滑價、股息與稅費，且過去績效不代表未來。")
+### 分數判讀
+- 85分以上：可小量分批
+- 75–84分：等待確認
+- 65–74分：列入觀察
+- 50–64分：先等待
+- 49分以下：避免承接
 
-    if errors:
-        st.warning("部分代碼無法分析：\n\n" + "\n".join(errors))
-else:
-    st.info("在左側輸入股票代碼後，按「開始掃描」。")
+這不是保證獲利工具，重大新聞、財報與政策仍需另外查證。
+""")
+
+if errors:
+    st.error("以下代碼分析失敗：\n\n" + "\n".join(errors))
